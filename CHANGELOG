@@ -1,6 +1,34 @@
 IEC60870.NETAsync — Changelog
 =============================
 
+Changes to version 8.0.0
+------------------------
+- **BREAKING(CS103)**: `Iec103LinkParameters.FramingCodec`（单个实例）被 `FramingCodecFactory`
+  （`Func<IIec103FramingCodec>`，每条字节流调用一次）取代。编解码器持有分帧缓冲（半帧累积、
+  超时复位），天然是「每条流一份」的状态；共享实例会让不同流的字节灌进同一缓冲、帧互相污染。
+  迁移：`l.FramingCodec = new X()` → `l.FramingCodecFactory = () => new X()`。
+- fix(CS103): **TCP 从站的多会话共享同一个编解码器实例**。每个 `Iec103Server` 会话都拿到
+  同一份 `Iec103Options.Link` 引用，多个主站同时连接时字节混写、解出错误帧。现在每个会话
+  各自创建一个实例。
+- fix(CS103): **编解码器事件订阅从不退订**。会话销毁后仍被旧实例回调（写向已关闭传输），
+  且共享实例时一条 `STARTDT_ACT` 会被回送 N 遍。`SessionCore` / `Iec103Client` 现在保存
+  订阅委托并在释放（及客户端重连）时退订。
+- fix(CS103): **`Encode` 与 `ControlFrameResponse` 回送在写锁之外**。接口未承诺 `Encode`
+  无状态，有状态实现会与并发写撕裂；控制帧回送更可能和业务 I 帧字节交错。两者现在都在
+  `_codecWriteGate` 内。
+- examples(103): `SettingClient` 的推送收件箱**按 INF 分流**。此前读写共用一条队列，
+  读等 INF=100、写等 102/104，先到的帧被对方当噪声丢弃，并发下两边一起超时。
+- examples(103): `SettingClient` 召唤（FT1.2）模式新增操作锁。一次读要连续召唤 1 级队列
+  直到结束帧，两个操作并发会互相取走对方的帧再退回。推送模式仍可真正并发。
+- fix(examples): `SettingClient.TryCancelAsync` 在已持有操作锁时转调公开的 `CancelAsync`，
+  会重复获取不可重入的 `SemaphoreSlim` → 死锁。改走内部 Core 版本。
+- fix(examples): `SettingClient.PollClass1Async` 取出不匹配 `INF` 的帧后直接丢弃；
+  改为按快照长度扫描、其余退回队尾。
+- fix(examples): `SettingDevice`（从站模拟）的 `_devices` 是无锁 `Dictionary`，多主站
+  并发回调会破坏哈希桶。读写统一在 `_deviceGate` 内，「预发→执行」两阶段也因此串行化。
+- test: 新增 16 项并发回归（104 读写 / 103 FT1.2 读写 / 103-over-104 会话隔离与定值并发），
+  每条都做过「故意破坏实现、确认测试变红」的反证。
+
 Changes to version 7.0.1
 ------------------------
 - fix(CS103): 许继 TI=61 定值应答的 VSQ 少算了头元素。规约表28 写 VSQ=N，现场装置实测为
