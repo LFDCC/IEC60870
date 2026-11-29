@@ -26,7 +26,7 @@ public sealed class Iec103Client : IIec103Master
     private readonly Action<TouchSocketConfig>? _configureConfig;
 
     /// <summary>厂商私有帧编解码器；<c>null</c> 表示使用内置的标准 FT1.2 承载。</summary>
-    private readonly IIec103FramingCodec? _codec;
+    private IIec103FramingCodec? _codec;
 
     private IIec103LinkTransport? _transport;
     private LinkLayerEngine? _engine;
@@ -68,15 +68,10 @@ public sealed class Iec103Client : IIec103Master
         _port = port;
         _options = (options ?? new Iec103Options()).Clone();
         _linkParameters = _options.Link;
-        _codec = _linkParameters.FramingCodec;
         _configureConfig = configureConfig;
 
         _parser.FrameRejected += OnFrameRejected;
-        if (_codec is not null)
-        {
-            _codec.FrameRejected += OnFrameRejected;
-            _codec.ControlFrameResponse += OnCodecControlFrame;
-        }
+        AttachCodec();
     }
 
     /// <summary>
@@ -93,14 +88,9 @@ public sealed class Iec103Client : IIec103Master
         _serialPort = port ?? throw new ArgumentNullException(nameof(port));
         _options = (options ?? new Iec103Options()).Clone();
         _linkParameters = _options.Link;
-        _codec = _linkParameters.FramingCodec;
 
         _parser.FrameRejected += OnFrameRejected;
-        if (_codec is not null)
-        {
-            _codec.FrameRejected += OnFrameRejected;
-            _codec.ControlFrameResponse += OnCodecControlFrame;
-        }
+        AttachCodec();
     }
 
     /// <summary>
@@ -113,14 +103,45 @@ public sealed class Iec103Client : IIec103Master
         _stream = stream ?? throw new ArgumentNullException(nameof(stream));
         _options = (options ?? new Iec103Options()).Clone();
         _linkParameters = _options.Link;
-        _codec = _linkParameters.FramingCodec;
 
         _parser.FrameRejected += OnFrameRejected;
-        if (_codec is not null)
+        AttachCodec();
+    }
+
+    /// <summary>为本客户端（单条字节流）创建并订阅私有承载编解码器。</summary>
+    /// <remarks>
+    /// 客户端本身就是一条字节流，每次调用工厂拿一个新实例；
+    /// 重连因此等价于「重建 codec」，顺带丢弃上一轮残留的半帧。
+    /// </remarks>
+    private void AttachCodec()
+    {
+        DetachCodec();
+
+        _codec = _linkParameters.CreateCodec();
+        if (_codec is null)
         {
-            _codec.FrameRejected += OnFrameRejected;
-            _codec.ControlFrameResponse += OnCodecControlFrame;
+            return;
         }
+
+        _codec.FrameRejected += OnFrameRejected;
+        _codec.ControlFrameResponse += OnCodecControlFrame;
+    }
+
+    /// <summary>退订并丢弃当前编解码器（重连 / 释放时调用）。</summary>
+    /// <remarks>
+    /// 必须退订：实例虽会被丢弃，但事件委托反向持有本客户端，
+    /// 不退订会拖住它直到 codec 本身被回收。
+    /// </remarks>
+    private void DetachCodec()
+    {
+        if (_codec is null)
+        {
+            return;
+        }
+
+        _codec.FrameRejected -= OnFrameRejected;
+        _codec.ControlFrameResponse -= OnCodecControlFrame;
+        _codec = null;
     }
 
     private void OnFrameRejected(string hex, string reason)
@@ -134,6 +155,10 @@ public sealed class Iec103Client : IIec103Master
     }
 
     /// <summary>编解码器产生的控制帧（如 STARTDT_CON）写回传输层。</summary>
+    /// <remarks>
+    /// 必须持 <see cref="_codecWriteGate"/>：本回调由 <c>Feed</c> 在读循环里同步触发，
+    /// 而业务线程可能正在写 I 帧；不串行化会让控制帧与数据帧字节交错。
+    /// </remarks>
     private void OnCodecControlFrame(byte[] raw)
     {
         var transport = _transport;
@@ -147,7 +172,15 @@ public sealed class Iec103Client : IIec103Master
         {
             try
             {
-                await transport.WriteAsync(raw, ct).ConfigureAwait(false);
+                await _codecWriteGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await transport.WriteAsync(raw, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _codecWriteGate.Release();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -169,7 +202,7 @@ public sealed class Iec103Client : IIec103Master
     public Iec103PrivateTypeRegistry PrivateTypes { get; } = new();
 
     /// <summary>
-    /// 当前是否使用厂商自定义的帧承载（<c>Options.Link.FramingCodec</c> 非空）。
+    /// 当前是否使用厂商自定义的帧承载（<c>Options.Link.FramingCodecFactory</c> 非空）。
     /// </summary>
     /// <remarks>
     /// 自定义承载通常是平衡式：装置收到请求即回送，主站靠 <see cref="AsduReceived"/> 事件接收，
@@ -353,7 +386,9 @@ public sealed class Iec103Client : IIec103Master
             _connected = true;
             Interlocked.Exchange(ref _disconnectedRaised, 0);
             _parser.Reset();
-            _codec?.Reset();
+
+            // 重连视为一条新的字节流：重建编解码器，丢弃上一轮残留的半帧。
+            AttachCodec();
             _transactions.End();
 
             // 接收循环必须常开：所有请求（RequestClass*/总召/定值…）都靠它把应答
@@ -1475,12 +1510,12 @@ public sealed class Iec103Client : IIec103Master
         var transport = _transport ?? throw new InvalidOperationException("连接未建立");
         var codec = _codec!;
 
-        var frame = codec.Encode(asdu);
-        SafeInvoke("TraceFrame", () => TraceFrame?.Invoke($"[TX] {codec.Name} {Convert.ToHexString(frame)}"));
-
         await _codecWriteGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // 编码在写锁内：接口未要求 Encode 无状态，有状态实现在锁外会与并发写撕裂。
+            var frame = codec.Encode(asdu);
+            SafeInvoke("TraceFrame", () => TraceFrame?.Invoke($"[TX] {codec.Name} {Convert.ToHexString(frame)}"));
             await transport.WriteAsync(frame, ct).ConfigureAwait(false);
         }
         finally
@@ -1525,6 +1560,9 @@ public sealed class Iec103Client : IIec103Master
 
             _disposed = true;
             await DisconnectCoreAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // 释放后不再接受 codec 回调（分帧器可能在传输关闭后仍被喂字节）。
+            DetachCodec();
         }
         finally
         {

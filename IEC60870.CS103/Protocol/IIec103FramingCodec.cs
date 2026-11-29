@@ -31,6 +31,13 @@ public readonly record struct Iec103IncomingFrame(byte[] Raw, byte[] Asdu);
 /// ACD/DFC、固定帧应答）不在其内；接了自定义编解码器后，<c>ResetLinkAsync</c> 等
 /// 服务会抛 <see cref="NotSupportedException"/>。
 /// </para>
+/// <para>
+/// <b>实现约定：一个实例只服务一条字节流，不必线程安全。</b>
+/// <see cref="Feed"/> 会持有分帧缓冲（半帧累积），因此库按「每条流一份」创建实例
+/// （<c>Iec103LinkParameters.FramingCodecFactory</c>）——客户端实例、从站每个 TCP 会话、
+/// 串口/Stream 单链路各一份。唯一需要自行串行化的是 <see cref="Encode"/> 与
+/// <see cref="Feed"/> 之间的共享状态，而库已把编码放入写锁、把切帧放在单读循环内。
+/// </para>
 /// </remarks>
 public interface IIec103FramingCodec
 {

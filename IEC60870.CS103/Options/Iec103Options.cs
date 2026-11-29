@@ -107,7 +107,8 @@ public sealed class Iec103LinkParameters
     private readonly HashSet<byte> _linkAddresses = new() { 1 };
 
     /// <summary>
-    /// 厂商私有帧编解码器。<c>null</c>（默认）表示使用库内置的标准 FT1.2 承载。
+    /// 厂商私有帧编解码器工厂：<b>每条字节流</b>调用一次，返回全新实例。
+    /// <c>null</c>（默认）表示使用库内置的标准 FT1.2 承载。
     /// </summary>
     /// <remarks>
     /// <para>
@@ -121,8 +122,25 @@ public sealed class Iec103LinkParameters
     /// <c>RequestClass1Async</c> / <c>RequestClass2Async</c>）会抛
     /// <see cref="NotSupportedException"/>——它们依赖固定帧与 1/2 级队列。
     /// </para>
+    /// <para>
+    /// <b>为什么是工厂而不是实例</b>：编解码器持有分帧缓冲（半帧累积、超时复位），
+    /// 天然是「每条字节流一份」的状态。客户端实例、从站每个 TCP 会话、串口/Stream 单链路
+    /// 各是一条独立字节流，共享实例会让不同流的字节灌进同一缓冲、帧互相污染。
+    /// 事件订阅写在工厂里即可保证每个实例都挂上：
+    /// </para>
+    /// <code>
+    /// options.UseLinkParameters(l => l.FramingCodecFactory = () =>
+    /// {
+    ///     var codec = new VendorCodec();
+    ///     codec.ControlFrameReceived += TraceControlFrame;
+    ///     return codec;
+    /// });
+    /// </code>
     /// </remarks>
-    public IIec103FramingCodec? FramingCodec { get; set; }
+    public Func<IIec103FramingCodec>? FramingCodecFactory { get; set; }
+
+    /// <summary>为一条字节流创建编解码器实例（未配置自定义承载时返回 null）。</summary>
+    internal IIec103FramingCodec? CreateCodec() => FramingCodecFactory?.Invoke();
 
     /// <summary>
     /// 是否接受 255 广播帧（仅串口/Stream 从站使用）。默认 true。
@@ -160,7 +178,7 @@ public sealed class Iec103LinkParameters
         MaxRepeat = source.MaxRepeat;
         DrainClass1UntilEmpty = source.DrainClass1UntilEmpty;
         AcceptBroadcast = source.AcceptBroadcast;
-        FramingCodec = source.FramingCodec;
+        FramingCodecFactory = source.FramingCodecFactory;
 
         // 直接复制字段而非走 LocalLinkAddress setter：setter 会把集合重置为单地址，
         // 会丢掉 AddLinkAddress 添加的其余地址。

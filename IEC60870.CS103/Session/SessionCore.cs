@@ -42,8 +42,16 @@ internal sealed class SessionCore : IAsyncDisposable
     private readonly LinkLayerEngine _engine;
     private readonly Ft12FrameParser _parser = new();
 
-    /// <summary>厂商私有帧编解码器；<c>null</c> 表示使用内置的标准 FT1.2 承载。</summary>
+    /// <summary>本会话的编解码器；<c>null</c> 表示使用内置的标准 FT1.2 承载。</summary>
+    /// <remarks>
+    /// 每条会话（每条字节流）各持一个实例：编解码器含分帧缓冲，
+    /// 共享会让不同主站的字节灌进同一缓冲、帧互相污染。
+    /// </remarks>
     private readonly IIec103FramingCodec? _codec;
+
+    // 订阅委托必须存下来，Dispose 时才能退订同一个委托。
+    private readonly Action<string, string>? _onCodecFrameRejected;
+    private readonly Action<byte[]>? _onCodecControlFrameResponse;
 
     /// <summary>自定义承载下串行化写入，避免多线程上送时帧交错。</summary>
     private readonly SemaphoreSlim _codecWriteGate = new(1, 1);
@@ -105,7 +113,9 @@ internal sealed class SessionCore : IAsyncDisposable
         _sessionId = sessionId;
         _logger = logger;
         _filterByAddress = filterByAddress;
-        _codec = parameters.FramingCodec;
+
+        // 每条会话各自创建编解码器（工厂优先）：分帧缓冲按字节流隔离。
+        _codec = parameters.CreateCodec();
 
         _engine = new LinkLayerEngine(transport, parameters, msg => RaiseFrameTraceText(_sessionId, msg));
 
@@ -114,11 +124,13 @@ internal sealed class SessionCore : IAsyncDisposable
 
         if (_codec is not null)
         {
-            _codec.FrameRejected += (hex, reason) =>
+            _onCodecFrameRejected = (hex, reason) =>
                 _server.RaiseFrameRejectedById(_sessionId, new Iec103FrameRejectedEventArgs(hex, reason));
+            _codec.FrameRejected += _onCodecFrameRejected;
 
             // 链路控制交互（如 STARTDT_ACT → STARTDT_CON）由编解码器产生，这里写回传输层
-            _codec.ControlFrameResponse += raw => _ = SendControlFrameAsync(raw);
+            _onCodecControlFrameResponse = raw => _ = SendControlFrameAsync(raw);
+            _codec.ControlFrameResponse += _onCodecControlFrameResponse;
         }
 
         transport.TransportClosed += OnTransportClosed;
@@ -201,10 +213,12 @@ internal sealed class SessionCore : IAsyncDisposable
 
         try
         {
-            var frame = codec.Encode(asdu);
             await _codecWriteGate.WaitAsync(_cts.Token).ConfigureAwait(false);
             try
             {
+                // 编码必须在写锁内：接口未要求 Encode 无状态，有状态实现放锁外会与
+                // 并发写撕裂；同时保证「编码→写出」整段串行，帧序与调用序一致。
+                var frame = codec.Encode(asdu);
                 await _transport.WriteAsync(frame, _cts.Token).ConfigureAwait(false);
                 _server.RaiseRawFrameSentById(_sessionId, frame);
             }
@@ -755,6 +769,20 @@ internal sealed class SessionCore : IAsyncDisposable
 
         _disposed = true;
         _transport.TransportClosed -= OnTransportClosed;
+
+        // 退订 codec 事件：会话销毁后旧实例仍被回调会写向已关闭传输。
+        if (_codec is not null)
+        {
+            if (_onCodecFrameRejected is not null)
+            {
+                _codec.FrameRejected -= _onCodecFrameRejected;
+            }
+
+            if (_onCodecControlFrameResponse is not null)
+            {
+                _codec.ControlFrameResponse -= _onCodecControlFrameResponse;
+            }
+        }
 
         try
         {
