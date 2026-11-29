@@ -1,6 +1,13 @@
 IEC60870.NETAsync — Changelog
 =============================
 
+Changes to version 8.0.1
+------------------------
+- test: 新增 `tools/e2e-regression.sh`，覆盖 5 条链路的示例端到端回归：
+  104 服务端↔客户端、104 命令等待确认、103 FT1.2 over TCP、
+  103 许继 APDU 主站↔从站（27/27 验收项）、101 平衡式 over TCP。
+  脚本自带端口占用预检与 PID 树 + 端口双重清理，可重复执行。
+
 Changes to version 8.0.0
 ------------------------
 - **BREAKING(CS103)**: `Iec103LinkParameters.FramingCodec`（单个实例）被 `FramingCodecFactory`
