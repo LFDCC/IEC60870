@@ -208,7 +208,7 @@ public sealed record XujiApduFrame(int SendSequence, int ReceiveSequence, byte[]
 /// 库本身只保留标准 FT1.2。用法：
 /// <code>
 /// var options = new Iec103Options()
-///     .UseLinkParameters(l => l.FramingCodec = new XujiApduCodec());
+///     .UseLinkParameters(l => l.FramingCodecFactory = () => new XujiApduCodec());
 /// </code>
 /// 收到 STARTDT_ACT 时自动回 STARTDT_CON（装置连上即握手）。
 /// </remarks>

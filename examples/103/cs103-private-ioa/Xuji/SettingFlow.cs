@@ -4,6 +4,7 @@
 //------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -40,11 +41,36 @@ public sealed class SettingClient : IAsyncDisposable
     /// <summary>true = 装置主动推送（自定义承载）；false = 召唤拉取（标准 FT1.2）。</summary>
     private readonly bool _pushMode;
 
-    /// <summary>推送模式下装置上送的 TI=61 应答。</summary>
-    private readonly Channel<Asdu> _inbox = Channel.CreateUnbounded<Asdu>();
+    /// <summary>
+    /// 推送模式下装置上送的 TI=61 应答，<b>按 INF 分流</b>。
+    /// </summary>
+    /// <remarks>
+    /// 读（INF=100）与写（预发 101→返校 102→执行 103→确认 104）是两条独立的应答流，
+    /// 并发调用时共用一条队列会互相取走对方的帧：读循环等 100、写循环等 102/104，
+    /// 谁先到的帧就被另一方当作「不匹配」丢弃，两边一起超时。按 INF 分开后互不干扰。
+    /// </remarks>
+    private readonly ConcurrentDictionary<byte, Channel<Asdu>> _inboxes = new();
 
     /// <summary>召唤模式下，一批召唤结果中尚未消费的 ASDU。</summary>
+    /// <remarks>
+    /// 读写并发时两个调用会同时进出本队列；裸 Queue 会被并发破坏结构，
+    /// 故所有访问都在 <see cref="_gate"/> 内。
+    /// </remarks>
     private readonly Queue<Asdu> _polled = new();
+
+    /// <summary>保护 <see cref="_polled"/>（召唤模式的本地缓存）。</summary>
+    private readonly object _gate = new();
+
+    /// <summary>
+    /// 召唤模式下串行化整次读/写操作。
+    /// </summary>
+    /// <remarks>
+    /// FT1.2 是「召唤拉取」：一次读要连续召唤 1 级队列直到结束帧，期间收到的任何
+    /// TI=61 帧都只能靠 INF 猜测归属。两个操作并发时会互相把对方的帧取出来再退回，
+    /// 空转且可能把「谁先拿到结束帧」搞错。推送模式不需要它——每条 INF 有自己的收件箱，
+    /// 可以真正并发。
+    /// </remarks>
+    private readonly SemaphoreSlim _operationLock = new(1, 1);
 
     /// <summary>构造定值客户端。</summary>
     /// <param name="client">已连接的主站。</param>
@@ -63,7 +89,7 @@ public sealed class SettingClient : IAsyncDisposable
         }
     }
 
-    /// <summary>把收到的本装置（CA 匹配）的 TI=61 应答转入队列；其余报文不处理。</summary>
+    /// <summary>把收到的本装置（CA 匹配）的 TI=61 应答按 INF 转入对应队列；其余报文不处理。</summary>
     private void OnAsduReceived(in Iec103AsduView asdu)
     {
         if (asdu.TypeId != XujiTypeIds.SettingCommand)
@@ -77,14 +103,23 @@ public sealed class SettingClient : IAsyncDisposable
             return;
         }
 
-        _inbox.Writer.TryWrite(Asdu.Materialize(in asdu));
+        Inbox(asdu.Inf).Writer.TryWrite(Asdu.Materialize(in asdu));
     }
+
+    /// <summary>取某个 INF 的收件箱（不存在则创建）。</summary>
+    private Channel<Asdu> Inbox(byte inf)
+        => _inboxes.GetOrAdd(inf, static _ => Channel.CreateUnbounded<Asdu>());
 
     /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
         _client.AsduReceived -= OnAsduReceived;
-        _inbox.Writer.TryComplete();
+
+        foreach (var inbox in _inboxes.Values)
+        {
+            inbox.Writer.TryComplete();
+        }
+
         return default;
     }
 
@@ -95,7 +130,10 @@ public sealed class SettingClient : IAsyncDisposable
     /// <param name="ct">取消令牌。</param>
     /// <exception cref="TimeoutException">超时未收到结束帧。</exception>
     /// <exception cref="InvalidOperationException">装置否定应答（无此定值）。</exception>
-    public async Task<XujiSettingValue[]> ReadAsync(byte cpu, byte zone, int timeoutMs = 5000, CancellationToken ct = default)
+    public Task<XujiSettingValue[]> ReadAsync(byte cpu, byte zone, int timeoutMs = 5000, CancellationToken ct = default)
+        => SerializedAsync(() => ReadCoreAsync(cpu, zone, timeoutMs, ct), ct);
+
+    private async Task<XujiSettingValue[]> ReadCoreAsync(byte cpu, byte zone, int timeoutMs, CancellationToken ct)
     {
         // INF=100 调定值，定值序号=0 表示整区
         await SendAsync(XujiSettingInf.Read, new XujiSettingCommand(cpu, zone, 0, Array.Empty<XujiSettingValue>()), ct);
@@ -130,10 +168,14 @@ public sealed class SettingClient : IAsyncDisposable
     /// <param name="timeoutMs">每一步的超时。</param>
     /// <param name="ct">取消令牌。</param>
     /// <exception cref="InvalidOperationException">返校值与预发值不一致，或装置否定确认。</exception>
-    public async Task WriteAsync(byte cpu, byte zone, XujiSettingValue[] values, int timeoutMs = 5000, CancellationToken ct = default)
+    public Task WriteAsync(byte cpu, byte zone, XujiSettingValue[] values, int timeoutMs = 5000, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(values);
+        return SerializedAsync(() => WriteCoreAsync(cpu, zone, values, timeoutMs, ct), ct);
+    }
 
+    private async Task WriteCoreAsync(byte cpu, byte zone, XujiSettingValue[] values, int timeoutMs, CancellationToken ct)
+    {
         // ── 1. 预发（INF=101）──
         await SendAsync(XujiSettingInf.PreSet, new XujiSettingCommand(cpu, zone, 1, values), ct);
 
@@ -157,7 +199,10 @@ public sealed class SettingClient : IAsyncDisposable
     /// <summary>撤销一次已预发但未执行的定值修改（INF=105 → 106）。</summary>
     /// <param name="timeoutMs">超时。</param>
     /// <param name="ct">取消令牌。</param>
-    public async Task CancelAsync(int timeoutMs = 5000, CancellationToken ct = default)
+    public Task CancelAsync(int timeoutMs = 5000, CancellationToken ct = default)
+        => SerializedAsync(() => CancelCoreAsync(timeoutMs, ct), ct);
+
+    private async Task CancelCoreAsync(int timeoutMs, CancellationToken ct)
     {
         await SendAsync(XujiSettingInf.Cancel, new XujiSettingCommand(0, 0, 0, Array.Empty<XujiSettingValue>()), ct);
         await WaitAckAsync(XujiSettingInf.CancelAck, timeoutMs, ct);
@@ -173,9 +218,14 @@ public sealed class SettingClient : IAsyncDisposable
     /// <param name="timeoutMs">每一步的超时。</param>
     /// <param name="ct">取消令牌。</param>
     /// <exception cref="InvalidOperationException">返校值不一致或装置否定确认。</exception>
-    public async Task WriteSingleAsync(
+    public Task WriteSingleAsync(
         byte cpu, byte zone, byte index, XujiSettingValue value,
         int timeoutMs = 5000, CancellationToken ct = default)
+        => SerializedAsync(() => WriteSingleCoreAsync(cpu, zone, index, value, timeoutMs, ct), ct);
+
+    private async Task WriteSingleCoreAsync(
+        byte cpu, byte zone, byte index, XujiSettingValue value,
+        int timeoutMs, CancellationToken ct)
     {
         var values = new[] { value };
 
@@ -197,10 +247,54 @@ public sealed class SettingClient : IAsyncDisposable
     }
 
     /// <summary>撤销单项定值修改（INF=111 → 112）。</summary>
-    public async Task CancelSingleAsync(int timeoutMs = 5000, CancellationToken ct = default)
+    public Task CancelSingleAsync(int timeoutMs = 5000, CancellationToken ct = default)
+        => SerializedAsync(() => CancelSingleCoreAsync(timeoutMs, ct), ct);
+
+    private async Task CancelSingleCoreAsync(int timeoutMs, CancellationToken ct)
     {
         await SendAsync(XujiSettingInf.SingleCancel, new XujiSettingCommand(0, 0, 0, Array.Empty<XujiSettingValue>()), ct);
         await WaitAckAsync(XujiSettingInf.SingleCancelAck, timeoutMs, ct);
+    }
+
+    /// <summary>
+    /// 召唤模式下串行化一次完整操作；推送模式下直接执行（各 INF 有独立收件箱，可并发）。
+    /// </summary>
+    private async Task<T> SerializedAsync<T>(Func<Task<T>> action, CancellationToken ct)
+    {
+        if (_pushMode)
+        {
+            return await action().ConfigureAwait(false);
+        }
+
+        await _operationLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
+    }
+
+    /// <summary>无返回值的 <see cref="SerializedAsync{T}"/>。</summary>
+    private async Task SerializedAsync(Func<Task> action, CancellationToken ct)
+    {
+        if (_pushMode)
+        {
+            await action().ConfigureAwait(false);
+            return;
+        }
+
+        await _operationLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
     // ── 内部 ───────────────────────────────────────────────────────
@@ -263,6 +357,10 @@ public sealed class SettingClient : IAsyncDisposable
     }
 
     /// <summary>取下一条 INF 匹配的 TI=61 应答。</summary>
+    /// <remarks>
+    /// 推送模式：只读该 INF 自己的收件箱，不存在「取到别的子命令的帧再丢弃」的场景。
+    /// 召唤模式：本地缓存与新召唤的批次同样按 INF 过滤。
+    /// </remarks>
     private async ValueTask<Asdu> ReadNextAsync(byte expectInf, int timeoutMs, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -274,7 +372,7 @@ public sealed class SettingClient : IAsyncDisposable
             try
             {
                 asdu = _pushMode
-                    ? await _inbox.Reader.ReadAsync(timeout.Token).ConfigureAwait(false)
+                    ? await Inbox(expectInf).Reader.ReadAsync(timeout.Token).ConfigureAwait(false)
                     : await PollClass1Async(expectInf, timeout.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -298,33 +396,67 @@ public sealed class SettingClient : IAsyncDisposable
     /// </remarks>
     private async Task<Asdu?> PollClass1Async(byte expectInf, CancellationToken ct)
     {
-        while (_polled.Count > 0)
+        var pending = TakePolled(expectInf);
+        if (pending is not null)
         {
-            var pending = _polled.Dequeue();
-            if (pending.TypeId == XujiTypeIds.SettingCommand && pending.Inf == expectInf)
-            {
-                return pending;
-            }
+            return pending;
         }
 
         var batch = await _client.RequestClass1Async(_ca, ct: ct).ConfigureAwait(false);
 
-        foreach (var asdu in batch)
+        lock (_gate)
         {
-            if (asdu.TypeId == XujiTypeIds.SettingCommand && asdu.Inf == expectInf)
+            foreach (var asdu in batch)
             {
-                _polled.Enqueue(asdu);
+                if (asdu.TypeId == XujiTypeIds.SettingCommand)
+                {
+                    _polled.Enqueue(asdu);
+                }
             }
         }
 
-        return _polled.Count > 0 ? _polled.Dequeue() : null;
+        // 取出本 INF 的帧；取不到返回 null 让上层重新召唤（其它子命令的应答留在队列）。
+        return TakePolled(expectInf);
     }
 
+    /// <summary>
+    /// 从本地缓存取一条指定 INF 的应答；不匹配的帧原样留在队列里。
+    /// </summary>
+    /// <remarks>
+    /// 按入队前的长度扫描一轮：命中的取走，其余退回队尾。
+    /// 读写并发时另一条子命令的应答（如写线程的 102/104）不能被读线程丢掉。
+    /// </remarks>
+    private Asdu? TakePolled(byte expectInf)
+    {
+        lock (_gate)
+        {
+            var scan = _polled.Count;
+            while (scan-- > 0)
+            {
+                var candidate = _polled.Dequeue();
+                if (candidate.Inf == expectInf)
+                {
+                    return candidate;
+                }
+
+                _polled.Enqueue(candidate);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>撤销一次已预发但未执行的修改。</summary>
+    /// <remarks>
+    /// 只在 Write/WriteSingle 的失败分支调用，此时外层已持有操作锁。
+    /// 必须走 <c>Core</c> 版本：调 <see cref="CancelAsync"/> 会再取一次
+    /// <see cref="_operationLock"/>，而 SemaphoreSlim 不可重入 → 死锁。
+    /// </remarks>
     private async Task TryCancelAsync(CancellationToken ct)
     {
         try
         {
-            await CancelAsync(ct: ct);
+            await CancelCoreAsync(timeoutMs: 2000, ct).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -358,7 +490,14 @@ public sealed class SettingDevice
     private readonly byte _fun;
 
     /// <summary>CA → 该装置的状态（表、当前运行区、预发暂存）。</summary>
+    /// <remarks>
+    /// 每个主站连接有独立的读循环，都会回调 <c>AsduReceived</c>，故并发访问本字典；
+    /// 保护范围是所有读写 <see cref="_devices"/> 及其内层表的位置。
+    /// </remarks>
     private readonly Dictionary<int, DeviceState> _devices = new();
+
+    /// <summary>保护 <see cref="_devices"/> 与各装置内层状态。</summary>
+    private readonly object _deviceGate = new();
 
     /// <summary>定值区号 15 = 查询当前运行区（表26 注）。</summary>
     public const byte SettingZoneCurrent = 15;
@@ -384,7 +523,7 @@ public sealed class SettingDevice
         _fun = fun;
     }
 
-    /// <summary>取某 CA 的装置状态，不存在则创建。</summary>
+    /// <summary>取某 CA 的装置状态，不存在则创建。调用方须持有 <see cref="_deviceGate"/>。</summary>
     private DeviceState StateOf(int ca)
     {
         if (!_devices.TryGetValue(ca, out var state))
@@ -402,15 +541,35 @@ public sealed class SettingDevice
     /// <param name="zone">定值区号。</param>
     /// <param name="values">该区全部定值项。</param>
     public void SetTable(int ca, byte cpu, byte zone, XujiSettingValue[] values)
-        => StateOf(ca).Table[(cpu, zone)] = values;
+    {
+        lock (_deviceGate)
+        {
+            StateOf(ca).Table[(cpu, zone)] = values;
+        }
+    }
 
     /// <summary>设置某装置当前运行区号（切换定值区命令生效后调用）。</summary>
-    public void SetCurrentZone(int ca, byte zone) => StateOf(ca).CurrentZone = zone;
+    public void SetCurrentZone(int ca, byte zone)
+    {
+        lock (_deviceGate)
+        {
+            StateOf(ca).CurrentZone = zone;
+        }
+    }
 
     /// <summary>挂接到从站的 ASDU 回调上。</summary>
     public void Attach()
         => _server.AsduReceived += OnAsdu;
 
+    /// <summary>
+    /// 处理一条 TI=61 命令。
+    /// </summary>
+    /// <remarks>
+    /// 整个处理在 <see cref="_deviceGate"/> 内：多主站连接各有独立读循环，
+    /// 并发到达时会同时读写同一装置的 Table/Pending。
+    /// 「预发 → 执行」两阶段也依赖这个串行化——插进来的另一台主站的写不能
+    /// 覆盖掉 Pending。
+    /// </remarks>
     private void OnAsdu(IIec103Session session, in Iec103AsduView asdu)
     {
         if (asdu.TypeId != XujiTypeIds.SettingCommand)
@@ -426,9 +585,19 @@ public sealed class SettingDevice
         // 应答必须回显请求里的 CA（装置地址<<8|单元地址）：
         // 一个从站可能服务多台装置/多个单元，用固定 _ca 会把应答发给错的地址。
         var ca = asdu.Ca;
+
+        lock (_deviceGate)
+        {
+            Handle(ca, session, asdu.Inf, cmd);
+        }
+    }
+
+    /// <summary>按 INF 分派（须在 <see cref="_deviceGate"/> 内调用）。</summary>
+    private void Handle(int ca, IIec103Session session, byte inf, XujiSettingCommand cmd)
+    {
         var device = StateOf(ca);
 
-        switch (asdu.Inf)
+        switch (inf)
         {
             case XujiSettingInf.Read:
                 RespondRead(session, ca, device, cmd);

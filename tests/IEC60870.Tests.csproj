@@ -28,6 +28,8 @@
     -->
     <Compile Include="..\examples\103\cs103-private-ioa\Xuji\XujiApduCodec.cs" Link="Vendor\XujiApduCodec.cs" />
     <Compile Include="..\examples\103\cs103-private-ioa\Xuji\XujiTypeIds.cs" Link="Vendor\XujiTypeIds.cs" />
+    <Compile Include="..\examples\103\cs103-private-ioa\Xuji\XujiPrivateTypes.cs" Link="Vendor\XujiPrivateTypes.cs" />
+    <Compile Include="..\examples\103\cs103-private-ioa\Xuji\SettingFlow.cs" Link="Vendor\SettingFlow.cs" />
   </ItemGroup>
 </Project>
 

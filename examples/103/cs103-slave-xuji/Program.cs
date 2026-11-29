@@ -69,12 +69,15 @@ void Trace(string dir, byte[] raw)
 // U 帧/S 帧在切帧阶段被消费，不产生 ASDU，需单独记录
 void TraceUOrS(byte[] raw) => Trace(raw.Length > 2 && raw[2] == 0x01 ? "RX S" : "RX U", raw);
 
-// 原始帧抓包：自定义承载下唯一能确认"字节到没到"的观察点
-var codec = new XujiApduCodec();
-codec.ControlFrameReceived += TraceUOrS;
-
+// 原始帧抓包：自定义承载下唯一能确认"字节到没到"的观察点。
+// 编解码器按会话创建（每条字节流一份），事件订阅写在工厂里。
 var options = new Iec103Options()
-    .UseLinkParameters(l => l.FramingCodec = codec);
+    .UseLinkParameters(l => l.FramingCodecFactory = () =>
+    {
+        var codec = new XujiApduCodec();
+        codec.ControlFrameReceived += TraceUOrS;
+        return codec;
+    });
 
 await using var server = new Iec103Server(options);
 XujiPrivateTypes.RegisterAll(server.PrivateTypes);

@@ -84,8 +84,8 @@ async Task RunLoopbackAsync(int tcpPort, bool apduFraming)
     var clientOptions = new Iec103Options();
     if (apduFraming)
     {
-        serverOptions.UseLinkParameters(l => l.FramingCodec = new XujiApduCodec());
-        clientOptions.UseLinkParameters(l => l.FramingCodec = new XujiApduCodec());
+        serverOptions.UseLinkParameters(l => l.FramingCodecFactory = () => new XujiApduCodec());
+        clientOptions.UseLinkParameters(l => l.FramingCodecFactory = () => new XujiApduCodec());
     }
 
     await using var server = new Iec103Server(serverOptions);

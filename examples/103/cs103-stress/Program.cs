@@ -197,7 +197,7 @@ static async Task RunMasterAsync(int port, StressConfig cfg, Metrics metrics, Ca
     var options = new Iec103Options();
     if (cfg.Xuji)
     {
-        options.UseLinkParameters(l => l.FramingCodec = new XujiApduCodec());
+        options.UseLinkParameters(l => l.FramingCodecFactory = () => new XujiApduCodec());
     }
 
     await using var client = new Iec103Client("127.0.0.1", port, options);
@@ -422,7 +422,7 @@ internal sealed class DeviceRuntime
 
                 if (_cfg.Xuji)
                 {
-                    l.FramingCodec = new XujiApduCodec();
+                    l.FramingCodecFactory = () => new XujiApduCodec();
                 }
             });
 

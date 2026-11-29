@@ -24,7 +24,7 @@ var rxFrames = new List<string>();
 var traceLock = new object();
 
 var options = new Iec103Options()
-    .UseLinkParameters(l => l.FramingCodec = new XujiApduCodec());
+    .UseLinkParameters(l => l.FramingCodecFactory = () => new XujiApduCodec());
 
 await using var client = new Iec103Client("127.0.0.1", port, options);
 XujiPrivateTypes.RegisterAll(client.PrivateTypes);
