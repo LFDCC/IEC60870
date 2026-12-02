@@ -176,8 +176,23 @@ public sealed class SettingClient : IAsyncDisposable
 
     private async Task WriteCoreAsync(byte cpu, byte zone, XujiSettingValue[] values, int timeoutMs, CancellationToken ct)
     {
-        // ── 1. 预发（INF=101）──
-        await SendAsync(XujiSettingInf.PreSet, new XujiSettingCommand(cpu, zone, 1, values), ct);
+        if (values.Length == 0)
+        {
+            throw new ArgumentException("批量定值下发至少要有一项", nameof(values));
+        }
+
+        // ── 1. 预发（INF=101）：按报文上限分帧，定值序号 = 本帧首项在区内的 0 基位置 ──
+        // 整区超过 MaxValuesPerFrame 项时不能塞进一帧（APDU 长度域只有 1 字节）；
+        // 装置按「序号 + 本帧项数」拼回整区，所以每帧序号必须递增而不能都填 0。
+        for (var offset = 0; offset < values.Length; offset += MaxValuesPerFrame)
+        {
+            var count = Math.Min(MaxValuesPerFrame, values.Length - offset);
+            var chunk = new XujiSettingValue[count];
+            Array.Copy(values, offset, chunk, 0, count);
+
+            await SendAsync(XujiSettingInf.PreSet,
+                new XujiSettingCommand(cpu, zone, (byte)offset, chunk), ct);
+        }
 
         // ── 2. 收返校（INF=102），逐项比对 ──
         var echoed = await CollectAsync(XujiSettingInf.Verify, timeoutMs, ct);
@@ -190,7 +205,7 @@ public sealed class SettingClient : IAsyncDisposable
         }
 
         // ── 3. 执行（INF=103）──
-        await SendAsync(XujiSettingInf.Execute, new XujiSettingCommand(cpu, zone, 1, Array.Empty<XujiSettingValue>()), ct);
+        await SendAsync(XujiSettingInf.Execute, new XujiSettingCommand(cpu, zone, 0, Array.Empty<XujiSettingValue>()), ct);
 
         // ── 4. 收执行确认（INF=104）──
         await WaitAckAsync(XujiSettingInf.ExecuteAck, timeoutMs, ct);
@@ -510,8 +525,17 @@ public sealed class SettingDevice
         /// <summary>当前运行区号；应答区号 15 的召唤时用它代替。</summary>
         public byte CurrentZone { get; set; }
 
-        /// <summary>已预发但未执行的值（预发-执行两阶段）。</summary>
-        public (byte Cpu, byte Zone, XujiSettingValue[] Values)? Pending { get; set; }
+        /// <summary>
+        /// 批量预发（INF=101）的暂存：键是区内 0 基序号。
+        /// </summary>
+        /// <remarks>
+        /// 整区下发会按报文上限分帧，同一区因此会来多次预发帧；每帧带着
+        /// 「本帧首项在区内的位置」，按序号合并才能拼回整区，不能后帧覆盖前帧。
+        /// </remarks>
+        public (byte Cpu, byte Zone, Dictionary<int, XujiSettingValue> Values)? PendingBatch { get; set; }
+
+        /// <summary>单项预发（INF=107）：执行时只改写这一项。</summary>
+        public (byte Cpu, byte Zone, byte Index, XujiSettingValue[] Values)? PendingSingle { get; set; }
     }
 
     /// <summary>构造装置侧模拟。</summary>
@@ -604,8 +628,11 @@ public sealed class SettingDevice
                 break;
 
             case XujiSettingInf.PreSet:
-                device.Pending = (cmd.CpuBoard, ResolveZone(device, cmd.Zone), cmd.Values);
-                RespondValues(session, ca, XujiSettingInf.Verify, cmd);
+                StageBatch(device, cmd);
+                // 整区下发会分多帧预发，末帧 COT=10 只表示「整批结束」；
+                // 装置按区大小判断凑齐没有，凑齐才回结束帧，避免主站在第一片后提前收尾。
+                RespondValues(session, ca, XujiSettingInf.Verify, cmd,
+                    sendEnd: ZoneFullyStaged(device, cmd.CpuBoard, ResolveZone(device, cmd.Zone)));
                 break;
 
             case XujiSettingInf.Execute:
@@ -613,7 +640,7 @@ public sealed class SettingDevice
                 break;
 
             case XujiSettingInf.Cancel:
-                device.Pending = null;
+                device.PendingBatch = null;
                 session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
                     XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.CancelAck,
                     new XujiSettingCommand(cmd.CpuBoard, cmd.Zone, 0, Array.Empty<XujiSettingValue>()),
@@ -622,7 +649,7 @@ public sealed class SettingDevice
 
             // ── 单项定值修改（表29/30）：预发→返校→执行→确认 ──
             case XujiSettingInf.SinglePreSet:
-                device.Pending = (cmd.CpuBoard, ResolveZone(device, cmd.Zone), cmd.Values);
+                device.PendingSingle = (cmd.CpuBoard, ResolveZone(device, cmd.Zone), cmd.Index, cmd.Values);
                 RespondValues(session, ca, XujiSettingInf.SingleVerify, cmd);
                 break;
 
@@ -631,7 +658,7 @@ public sealed class SettingDevice
                 break;
 
             case XujiSettingInf.SingleCancel:
-                device.Pending = null;
+                device.PendingSingle = null;
                 session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
                     XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.SingleCancelAck,
                     new XujiSettingCommand(cmd.CpuBoard, cmd.Zone, 0, Array.Empty<XujiSettingValue>()),
@@ -639,6 +666,31 @@ public sealed class SettingDevice
                 break;
         }
     }
+
+    /// <summary>
+    /// 批量预发（INF=101）：把本帧的值按「区内 0 基序号」合并进暂存。
+    /// </summary>
+    /// <remarks>
+    /// 定值序号是本帧首项在区内的位置（表28），分帧下发时同一区会有多个预发帧；
+    /// 换装置或换区则开新的暂存，避免上一轮的残值混进来。
+    /// </remarks>
+    private static void StageBatch(DeviceState device, XujiSettingCommand cmd)
+    {
+        var zone = ResolveZone(device, cmd.Zone);
+        var buffer = device.PendingBatch is { } existing
+            && existing.Cpu == cmd.CpuBoard
+            && existing.Zone == zone
+            ? existing.Values
+            : new Dictionary<int, XujiSettingValue>();
+
+        for (var i = 0; i < cmd.Values.Length; i++)
+        {
+            buffer[cmd.Index + i] = cmd.Values[i];
+        }
+
+        device.PendingBatch = (cmd.CpuBoard, zone, buffer);
+    }
+
 
     /// <summary>把区号 15（当前运行区）换成该装置的实际区号；其余原样返回。</summary>
     private static byte ResolveZone(DeviceState device, byte zone)
@@ -648,7 +700,7 @@ public sealed class SettingDevice
     private void RespondSingleExecute(
         IIec103Session session, int ca, DeviceState device, XujiSettingCommand cmd)
     {
-        if (device.Pending is not { } pending || pending.Values.Length == 0)
+        if (device.PendingSingle is not { } pending || pending.Values.Length == 0)
         {
             session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
                 XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.SingleExecuteAck,
@@ -663,7 +715,7 @@ public sealed class SettingDevice
         if (!applied)
         {
             // 区不存在或序号越界：回否定，绝不假装写成功
-            device.Pending = null;
+            device.PendingSingle = null;
             session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
                 XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.SingleExecuteAck,
                 new XujiSettingCommand(cmd.CpuBoard, cmd.Zone, cmd.Index, Array.Empty<XujiSettingValue>()),
@@ -672,7 +724,7 @@ public sealed class SettingDevice
         }
 
         table![cmd.Index] = pending.Values[0];
-        device.Pending = null;
+        device.PendingSingle = null;
 
         session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
             XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.SingleExecuteAck,
@@ -715,8 +767,33 @@ public sealed class SettingDevice
             XujiSettingInf.Read);
     }
 
-    /// <summary>回送一组定值（返校用），最后一帧 COT=10。</summary>
-    private void RespondValues(IIec103Session session, int ca, byte inf, XujiSettingCommand cmd)
+    /// <summary>
+    /// 整区是否已被预发帧完整覆盖（用于决定返校要不要收尾）。
+    /// </summary>
+    /// <remarks>
+    /// 区不存在时返回 true：让主站正常收到结束帧、按返校比对失败收场，
+    /// 而不是干等到超时。
+    /// </remarks>
+    private static bool ZoneFullyStaged(DeviceState device, byte cpu, byte zone)
+    {
+        if (device.PendingBatch is not { } pending)
+        {
+            return false;
+        }
+
+        if (!device.Table.TryGetValue((cpu, zone), out var table))
+        {
+            return true;
+        }
+
+        return pending.Values.Count >= table.Length
+            && Enumerable.Range(0, table.Length).All(pending.Values.ContainsKey);
+    }
+
+    /// <summary>回送一组定值（返校用）。</summary>
+    /// <param name="sendEnd">是否追加 COT=10 结束帧；整区分帧预发时只有凑齐的那一帧才发。</param>
+    private void RespondValues(
+        IIec103Session session, int ca, byte inf, XujiSettingCommand cmd, bool sendEnd = true)
     {
         var values = cmd.Values;
         for (var offset = 0; offset < values.Length; offset += SettingClient.MaxValuesPerFrame)
@@ -732,15 +809,21 @@ public sealed class SettingDevice
                 count: 1 + count));
         }
 
-        SendEndFrame(session, ca, cmd, inf);
+        if (sendEnd)
+        {
+            SendEndFrame(session, ca, cmd, inf);
+        }
     }
 
-    /// <summary>INF=103 执行：落盘并回 104 确认；没有预发内容回否定。</summary>
+    /// <summary>
+    /// INF=103 批量执行：把预发暂存整体落盘并回 104 确认；没有预发内容或序号越界回否定。
+    /// </summary>
     private void RespondExecute(
         IIec103Session session, int ca, DeviceState device, XujiSettingCommand cmd)
     {
-        if (device.Pending is not { } pending)
+        if (device.PendingBatch is not { } pending || pending.Values.Count == 0)
         {
+            device.PendingBatch = null;
             session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
                 XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.ExecuteAck,
                 new XujiSettingCommand(cmd.CpuBoard, cmd.Zone, 0, Array.Empty<XujiSettingValue>()),
@@ -748,8 +831,24 @@ public sealed class SettingDevice
             return;
         }
 
-        device.Table[(pending.Cpu, pending.Zone)] = pending.Values;
-        device.Pending = null;
+        // 区不存在、或任一项序号越界：整体否定，绝不部分落盘
+        if (!device.Table.TryGetValue((pending.Cpu, pending.Zone), out var table)
+            || pending.Values.Keys.Any(index => index < 0 || index >= table.Length))
+        {
+            device.PendingBatch = null;
+            session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(
+                XujiTypeIds.SettingCommand, ca, _fun, XujiSettingInf.ExecuteAck,
+                new XujiSettingCommand(cmd.CpuBoard, cmd.Zone, 0, Array.Empty<XujiSettingValue>()),
+                XujiCot.Negative));
+            return;
+        }
+
+        foreach (var pair in pending.Values)
+        {
+            table[pair.Key] = pair.Value;
+        }
+
+        device.PendingBatch = null;
 
         // 表27：执行确认，定值序号=0，COT=20
         session.SendAsduAsync(XujiPrivateTypes.CreateAsdu(

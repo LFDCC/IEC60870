@@ -149,6 +149,39 @@ async Task RunAsync()
             : $"第 {idx + 1} 项为 {(after.Length > idx ? after[idx].Raw.ToString() : "越界")}（期望 4321）");
     });
 
+    // 批量下发与单项下发是两条独立通道，判别字段是 INF：
+    //   表26/27/28  整区：INF=101 预发 → 102 返校 → 103 执行 → 104 确认
+    //   表29/30     单项：INF=107 预发 → 108 返校 → 109 执行 → 110 确认
+    // 注意「只改了 1 项」不等于单项通道——只带 1 项走 101 仍是整区语义。
+    // 走区 1（非当前区）做批量：不影响后续读当前区的用例。
+    await Step("批量定值修改 - 整区预发/返校/执行 (INF=101/102/103/104)", async () =>
+    {
+        const byte batchZone = 1;
+
+        var settings = new SettingClient(client, ca, Fun);
+        var before = await settings.ReadAsync(cpu: 1, zone: batchZone, timeoutMs: 5000);
+        if (before.Length == 0) return (false, $"区 {batchZone} 无定值，无法做批量下发");
+
+        // 整区每项在原值上 +1，既能验证全部项都被改写，又不破坏原有量纲/系数
+        var target = before
+            .Select(v => new XujiSettingValue((ushort)(v.Raw + 1), v.ScaleCode, v.IsData))
+            .ToArray();
+
+        await settings.WriteAsync(cpu: 1, zone: batchZone, target, timeoutMs: 8000);
+
+        var after = await settings.ReadAsync(cpu: 1, zone: batchZone, timeoutMs: 5000);
+        if (after.Length != target.Length)
+        {
+            return (false, $"回读项数 {after.Length}，期望 {target.Length}");
+        }
+
+        var mismatch = Enumerable.Range(0, target.Length)
+            .FirstOrDefault(i => after[i].Raw != target[i].Raw, -1);
+        return mismatch < 0
+            ? (true, $"区 {batchZone} 共 {target.Length} 项已改写并回读一致（首项 {before[0].Raw}→{after[0].Raw}）")
+            : (false, $"第 {mismatch + 1} 项回读 {after[mismatch].Raw}，期望 {target[mismatch].Raw}");
+    });
+
     await Step("一般命令 - 信号复归 (TI=20)", async () =>
     {
         await client.SendAsduAsync(new Asdu(
