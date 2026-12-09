@@ -376,10 +376,34 @@ public sealed class Iec104Client : TcpClient, IIec104Master, IIec104ApduSink
     /// 读命令按 CA+IOA 认领监视方向数据帧），都只唤醒各自挂起的等待者，
     /// 不影响用户订阅的 <see cref="AsduReceived"/>。
     /// </summary>
+    /// <remarks>
+    /// 有挂起请求时，把收到的 APDU 一并交给匹配器，让
+    /// <see cref="ControlConfirmation.ResponseApdu"/> / <see cref="ReadResponse.ResponseApdu"/>
+    /// 自带原始报文 —— 调用方不必再从全量事件流里按时间/类型猜哪一帧属于本次操作。
+    /// 无挂起请求时零分配（不重建 APDU）。
+    /// </remarks>
     private void OnConfirmationAsdu(in AsduView view)
     {
-        _confirmationTracker.TryComplete(in view, _al);
-        _readTracker.TryComplete(in view, _al, TypeHandlers);
+        var hasControl = _confirmationTracker.HasPending;
+        var hasRead = _readTracker.HasPending;
+
+        // 两个表都没人在等：直接返回，连 APDU 都不重建
+        if (!hasControl && !hasRead)
+        {
+            return;
+        }
+
+        var apdu = ControlConfirmMatcher.RebuildApdu(view.Raw);
+
+        if (hasControl)
+        {
+            _confirmationTracker.TryComplete(in view, _al, apdu);
+        }
+
+        if (hasRead)
+        {
+            _readTracker.TryComplete(in view, _al, TypeHandlers, apdu);
+        }
     }
 
     #endregion 发送

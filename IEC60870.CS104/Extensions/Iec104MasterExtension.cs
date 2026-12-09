@@ -85,6 +85,9 @@ public static class Iec104MasterExtension
         var selectBit = ControlConfirmMatcher.GetSelectBit(io);
         var key = ControlConfirmMatcher.MakeKey(io.Type, ca, io.ObjectAddress, selectBit);
 
+        // 请求 ASDU 随结果一起返回，调用方不必再从事件流里捞
+        var request = CommandBuilder.Control(master.Parameters, cot, ca, io);
+
         var tcs = new TaskCompletionSource<ControlConfirmation>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         tracker.Register(key, tcs);
@@ -92,14 +95,19 @@ public static class Iec104MasterExtension
         try
         {
             // 1) 发送命令（k 窗口满时内部异步背压，不阻塞线程）
-            await master.SendControlCommandAsync(cot, ca, io, cancellationToken).ConfigureDefaultAwait();
+            await master.SendAsync(request, cancellationToken).ConfigureDefaultAwait();
 
             // 2) 等待服务端回送的 ACT-CON（带超时保护）
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(master.CommandConfirmationTimeout);
             try
             {
-                return await tcs.Task.WaitAsync(cts.Token).ConfigureDefaultAwait();
+                var confirmation = await tcs.Task.WaitAsync(cts.Token).ConfigureDefaultAwait();
+
+                // 请求 ASDU 在拿到确认后回填：发送前不编码、不预先分配，
+                // 超时/取消时也不会白白编码一次
+                confirmation.RequestAsdu = ControlConfirmMatcher.EncodeAsdu(request, master.Parameters);
+                return confirmation;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -144,6 +152,9 @@ public static class Iec104MasterExtension
         var tracker = ((Iec104Client)master).ReadTracker;
         var key = ReadResponseTracker.MakeKey(ca, ioa);
 
+        // 请求 ASDU 随结果一起返回，调用方不必再从事件流里捞
+        var request = CommandBuilder.Read(master.Parameters, ca, ioa);
+
         var tcs = new TaskCompletionSource<ReadResponse>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         tracker.Register(key, tcs);
@@ -151,14 +162,18 @@ public static class Iec104MasterExtension
         try
         {
             // 1) 先登记再发送：应答可能紧随发送返回，登记晚一步就会漏掉。
-            await master.SendReadCommandAsync(ca, ioa, cancellationToken).ConfigureDefaultAwait();
+            await master.SendAsync(request, cancellationToken).ConfigureDefaultAwait();
 
             // 2) 等待装置回送的数据（带超时保护）
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(master.CommandConfirmationTimeout);
             try
             {
-                return await tcs.Task.WaitAsync(cts.Token).ConfigureDefaultAwait();
+                var response = await tcs.Task.WaitAsync(cts.Token).ConfigureDefaultAwait();
+
+                // 请求 ASDU 在拿到应答后回填：发送前不编码、不预先分配
+                response.RequestAsdu = ControlConfirmMatcher.EncodeAsdu(request, master.Parameters);
+                return response;
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {

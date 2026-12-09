@@ -153,49 +153,6 @@ namespace cs104_waitasync_command
             }
         }
 
-        // ── 场景2：内建 SendControlCommandAndWaitAsync（内部即 WaitAsync）──
-
-        private static async Task ScenarioBuiltInWaitAsync(Iec104Client client)
-        {
-            Console.WriteLine("\n=== 场景2  SendControlCommandAndWaitAsync：单点命令 → 等待 ACT-CON ===");
-
-            // 一次 await 完成"发送 + 等待确认"，超时由 CommandConfirmationTimeout 控制
-            var cmd = new SingleCommand(5001, command: true, selectCommand: false, qu: 0);
-            Console.WriteLine("  [主站] 发送单点命令 C_SC_NA_1 IOA=5001（合闸，直接执行）...");
-
-            ControlConfirmation con = await client.SendControlCommandAndWaitAsync(
-                CauseOfTransmission.ACTIVATION, Ca, cmd);
-
-            Console.WriteLine($"  ✅ {con}");
-        }
-
-        // ── 场景3：超时演示 ───────────────────────────────────────────────
-
-        private static async Task ScenarioTimeout(Iec104Client client)
-        {
-            Console.WriteLine("\n=== 场景3  超时演示：从站不响应 IOA=9999，WaitAsync 限时返回 ===");
-
-            // 把确认超时临时调短，演示不必干等默认 5 秒
-            client.CommandConfirmationTimeout = TimeSpan.FromSeconds(1);
-
-            var cmd = new SingleCommand(9999, command: true, selectCommand: false, qu: 0);
-            Console.WriteLine("  [主站] 发送单点命令 IOA=9999（从站故意不回），限时 1s ...");
-
-            try
-            {
-                await client.SendControlCommandAndWaitAsync(CauseOfTransmission.ACTIVATION, Ca, cmd);
-                Console.WriteLine("  ⚠ 意外收到了确认（不应发生）");
-            }
-            catch (TimeoutException ex)
-            {
-                Console.WriteLine($"  ✅ 按预期超时: {ex.Message}");
-            }
-            finally
-            {
-                client.CommandConfirmationTimeout = TimeSpan.FromSeconds(5);
-            }
-        }
-
         // AsduView 是 ref struct 不能出回调，捕获必要字段供打印。
         private readonly record struct AsduSnapshot(TypeID TypeId, CauseOfTransmission Cot,
             int ElementCount, int Ca)
@@ -211,19 +168,84 @@ namespace cs104_waitasync_command
 
             var al = new ApplicationLayerParameters { SizeOfCA = 2, SizeOfIOA = 3, SizeOfCOT = 2 };
 
-            Iec104Server server = StartDemoServer(al);
+            var server = StartDemoServer(al);
             await server.StartAsync(Port);
             Console.WriteLine($"[从站] 已在 127.0.0.1:{Port} 启动");
             await Task.Delay(300); // 等监听就绪
 
             await using var client = new Iec104Client("127.0.0.1", Port, alParameters: al);
+
             await client.ConnectAsync();
             await client.StartDataTransferAsync();
             Console.WriteLine("[主站] 已连接并激活数据传输");
 
+            // 从站连上后就开始周期上送测量值，链路层还有 S 确认 / TESTFR 心跳。
+            // 这些帧都会触发 RawFrameSent / RawFrameReceived，但下面要拿的报文
+            // 完全不依赖事件流 —— 由操作结果对象直接带回。
+
             await ScenarioManualWaitAsync(client, al);
-            await ScenarioBuiltInWaitAsync(client);
-            await ScenarioTimeout(client);
+
+            // ══════════════════════════════════════════════════════════════
+            //  方式一（推荐）：从操作结果对象上直接取报文
+            // ══════════════════════════════════════════════════════════════
+            // ControlConfirmation / ReadResponse 自带两个字段：
+            //   RequestAsdu   本次发出的 ASDU（不含 APCI 帧头）
+            //   ResponseApdu  本次收到的完整 APDU（含 0x68 + 长度 + 控制域）
+            //
+            // 报文由响应匹配器在认领这一帧时顺带附上，因此**一定属于本次操作**。
+            // 不需要挂事件、不需要时间窗、不需要按 TI/COT 过滤 —— 装置周期上送的
+            // 遥信遥测根本不会进来。
+            Console.WriteLine("\n=== 方式一：结果对象自带报文 ===");
+
+            var con = await client.SendControlCommandAndWaitAsync(
+                CauseOfTransmission.ACTIVATION, Ca,
+                new SingleCommand(5001, command: true, selectCommand: false, qu: 0));
+
+            Console.WriteLine($"  控制命令: {con}");
+            Console.WriteLine($"  请求 ASDU   : {Convert.ToHexString(con.RequestAsdu)}");
+            Console.WriteLine($"  响应 APDU   : {Convert.ToHexString(con.ResponseApdu)}  （{con.ResponseApdu.Length} 字节）");
+
+            // 读命令（C_RD_NA_1）的 ReadResponse 有完全相同的两个字段。
+            // 本示例的从站没有实现读应答，这里只演示取值写法：
+            //
+            //     var read = await client.SendReadCommandAndWaitAsync(ca, ioa);
+            //     Console.WriteLine(Convert.ToHexString(read.RequestAsdu));    // 请求 ASDU
+            //     Console.WriteLine(Convert.ToHexString(read.ResponseApdu));   // 完整响应 APDU
+
+            // 同一套字段也适合落库存证：报文与业务结果在同一条记录里，天然对齐
+            Console.WriteLine($"  [归档] 请求 {con.RequestAsdu.Length}B / 响应 {con.ResponseApdu.Length}B");
+
+            // ── 超时场景：结果对象不会被返回，只能从发送事件拿到请求报文 ──
+            Console.WriteLine("\n=== 超时场景 ===");
+
+            // 超时抛异常时结果对象拿不到，此时想知道「到底发出去没有」，
+            // 用 RawFrameSent 事件 —— 它是库直接提供的全量下行报文出口。
+            var sent = new List<byte[]>();
+            void OnSent(byte[] apdu) => sent.Add(apdu);
+            client.RawFrameSent += OnSent;
+
+            client.CommandConfirmationTimeout = TimeSpan.FromSeconds(1);
+            try
+            {
+                await client.SendControlCommandAndWaitAsync(
+                    CauseOfTransmission.ACTIVATION, Ca,
+                    new SingleCommand(9999, command: true, selectCommand: false, qu: 0));
+            }
+            catch (TimeoutException ex)
+            {
+                Console.WriteLine($"  按预期超时: {ex.Message}");
+            }
+            finally
+            {
+                client.CommandConfirmationTimeout = TimeSpan.FromSeconds(5);
+                client.RawFrameSent -= OnSent;
+            }
+
+            // 按 TypeID 挑出本次命令的请求帧（期间可能有 S 确认等其它下行帧）
+            var request = sent.LastOrDefault(f => f.Length > 6 && f[6] == (byte)TypeID.C_SC_NA_1);
+            Console.WriteLine(request is null
+                ? "  （未捕获到请求帧）"
+                : $"  已发出（超时未确认）: {Convert.ToHexString(request)}");
 
             Console.WriteLine("\n[主站] 断开连接");
             await client.DisconnectAsync();

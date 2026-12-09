@@ -22,13 +22,14 @@ namespace IEC60870.CS104;
 internal sealed class ReadResponseTracker
 {
     private readonly object _gate = new object();
-
-    // 每个 (CA, IOA) 一个 FIFO 等待队列。读是低频操作，队列长度通常为 1。
     private readonly Dictionary<long, List<TaskCompletionSource<ReadResponse>>> _pending
         = new Dictionary<long, List<TaskCompletionSource<ReadResponse>>>();
 
     // 挂起等待者总数：接收热路径的无锁早退依据（只在锁内改写）。
     private int _pendingCount;
+
+    /// <summary>是否有挂起中的读请求（接收侧据此决定要不要重建完整 APDU）。</summary>
+    public bool HasPending => Volatile.Read(ref _pendingCount) > 0;
 
     /// <summary>构造 (CA, IOA) 二元组关联键。CA 最多 2 字节、IOA 最多 3 字节。</summary>
     internal static long MakeKey(int ca, int ioa) =>
@@ -80,7 +81,9 @@ internal sealed class ReadResponseTracker
     /// 另外，装置拒绝读时回的是 C_RD_NA_1 的否定应答（或未知地址类 COT），
     /// 此时立即交付「否定」结果，不让调用方白等到超时。
     /// </remarks>
-    public bool TryComplete(in AsduView view, ApplicationLayerParameters al, AsduTypeHandlerRegistry registry)
+    /// <param name="responseApdu">本次应答的完整 APDU；认领成功时附到结果上。</param>
+    public bool TryComplete(in AsduView view, ApplicationLayerParameters al,
+        AsduTypeHandlerRegistry registry, byte[] responseApdu = null)
     {
         if (Volatile.Read(ref _pendingCount) == 0)
         {
@@ -106,7 +109,8 @@ internal sealed class ReadResponseTracker
             }
 
             waiter.TrySetResult(new ReadResponse(
-                view.TypeId, view.Ca, ioa, isNegative: true, value: null, view.IsTest));
+                view.TypeId, view.Ca, ioa, isNegative: true, value: null, view.IsTest,
+                requestAsdu: null, responseApdu));
             return true;
         }
 
@@ -139,7 +143,8 @@ internal sealed class ReadResponseTracker
             }
 
             waiter.TrySetResult(new ReadResponse(
-                view.TypeId, view.Ca, ioa, isNegative: false, DecodeElement(view, 0, registry), view.IsTest));
+                view.TypeId, view.Ca, ioa, isNegative: false, DecodeElement(view, 0, registry), view.IsTest,
+                requestAsdu: null, responseApdu));
             return true;
         }
 
@@ -160,7 +165,8 @@ internal sealed class ReadResponseTracker
             }
 
             waiter.TrySetResult(new ReadResponse(
-                view.TypeId, view.Ca, value.ObjectAddress, isNegative: false, value, view.IsTest));
+                view.TypeId, view.Ca, value.ObjectAddress, isNegative: false, value, view.IsTest,
+                requestAsdu: null, responseApdu));
             completed = true;
         }
 
@@ -197,7 +203,7 @@ internal sealed class ReadResponseTracker
         }
     }
 
-    /// <summary>取走该 (CA, IOA) 的队首等待者；无等待者返回 null。</summary>
+    /// <summary>取走该 (CA, IOA) 的队首等待者；无等待者时返回 <c>default</c>（Tcs 为 null）。</summary>
     private TaskCompletionSource<ReadResponse> Dequeue(int ca, int ioa)
     {
         var key = MakeKey(ca, ioa);
@@ -208,7 +214,7 @@ internal sealed class ReadResponseTracker
                 return null;
             }
 
-            var tcs = queue[0];
+            var entry = queue[0];
             queue.RemoveAt(0);
             _pendingCount--;
 
@@ -217,7 +223,7 @@ internal sealed class ReadResponseTracker
                 _pending.Remove(key);
             }
 
-            return tcs;
+            return entry;
         }
     }
 

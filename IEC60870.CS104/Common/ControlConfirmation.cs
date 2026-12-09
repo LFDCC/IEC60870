@@ -5,8 +5,12 @@
 
 namespace IEC60870.CS104;
 
-/// <summary>一次控制命令确认的快照（不可变）。</summary>
-public readonly struct ControlConfirmation
+/// <summary>一次控制命令确认的快照。</summary>
+/// <remarks>
+/// 除 <see cref="RequestAsdu"/> 外全部只读。该字段由库在发送并拿到确认之后回填
+/// （<c>internal set</c>），调用方只能读——无需在匹配器登记时预先编码请求。
+/// </remarks>
+public struct ControlConfirmation
 {
     /// <summary>构造确认快照。</summary>
     public ControlConfirmation(TypeID typeId, int commonAddress, int ioa,
@@ -18,6 +22,18 @@ public readonly struct ControlConfirmation
         IsSelect = isSelect;     // true = 预发确认；false = 执行确认
         IsNegative = isNegative; // true = 否定确认（被拒）
         IsTest = isTest;
+        RequestAsdu = null;
+        ResponseApdu = null;
+    }
+
+    /// <summary>构造带原始报文的确认快照。</summary>
+    public ControlConfirmation(TypeID typeId, int commonAddress, int ioa,
+        bool isSelect, bool isNegative, bool isTest,
+        byte[] requestAsdu, byte[] responseApdu)
+        : this(typeId, commonAddress, ioa, isSelect, isNegative, isTest)
+    {
+        RequestAsdu = requestAsdu;
+        ResponseApdu = responseApdu;
     }
 
     /// <summary>确认对应的 ASDU 类型标识。</summary>
@@ -38,6 +54,26 @@ public readonly struct ControlConfirmation
     /// <summary>true = 测试帧确认。</summary>
     public bool IsTest { get; }
 
+    /// <summary>
+    /// 本次命令<b>发出的 ASDU</b>（不含 APCI 帧头）。
+    /// </summary>
+    /// <remarks>
+    /// 由 <c>SendControlCommandAndWaitAsync</c> 在拿到确认后回填，因此
+    /// 直接 <c>await</c> 到的结果里一定非 null。
+    /// 请求在发送时还没有分配 N(S)，故给 ASDU 本体而非完整 APDU。
+    /// </remarks>
+    public byte[] RequestAsdu { get; internal set; }
+
+    /// <summary>
+    /// 本次命令<b>收到的完整 APDU</b>（含 <c>0x68</c> + 长度 + 控制域 + ASDU）。
+    /// </summary>
+    /// <remarks>
+    /// 由确认匹配器在认领这一帧时附带，因此<b>一定属于本次命令</b>——
+    /// 不需要再从 <c>RawFrameReceived</c> 的全量事件流里按时间或类型猜归属。
+    /// 可直接用于抓包对照、逐字节比对、落库存证。
+    /// </remarks>
+    public byte[] ResponseApdu { get; internal set; }
+
     /// <summary>阶段中文名：预发结束 / 执行完成。</summary>
     public string Phase => IsSelect ? "预发结束" : "执行完成";
 
@@ -54,6 +90,47 @@ public readonly struct ControlConfirmation
 /// </summary>
 internal static class ControlConfirmMatcher
 {
+    /// <summary>
+    /// 由收到的 ASDU 重建完整 APDU，供确认/读应答结果对象携带。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 输出 <c>0x68 | 长度 | 控制域4 | ASDU</c>。长度与 ASDU 内容与线上帧完全一致，
+    /// 可直接用于抓包对照、逐字节比对 ASDU 部分。
+    /// </para>
+    /// <para>
+    /// <b>控制域的 N(S)/N(R) 填 0</b>：<see cref="AsduView"/> 不带序列号，而序列号对
+    /// 「这次操作收到了什么内容」没有意义（它是链路层的滑动窗口状态）。
+    /// 需要真实序号的场景用 <c>RawFrameReceived</c> 事件。
+    /// </para>
+    /// <para>
+    /// <b>只在认领成功时调用</b>——周期上送、无关帧不会产生这次分配，
+    /// 热路径开销与「有没有人在等确认」成正比，而不是与帧率成正比。
+    /// </para>
+    /// </remarks>
+    internal static byte[] RebuildApdu(ReadOnlySpan<byte> asdu)
+    {
+        var apdu = new byte[ApduCodec.ApciLength + asdu.Length];
+        ApduCodec.WriteIFormatHeader(apdu.AsSpan(0, ApduCodec.ApciLength), 0, 0, asdu.Length);
+        asdu.CopyTo(apdu.AsSpan(ApduCodec.ApciLength));
+        return apdu;
+    }
+
+    /// <summary>把 ASDU 编码成字节（结果对象携带请求报文用）。</summary>
+    internal static byte[] EncodeAsdu(ASDU asdu, ApplicationLayerParameters al)
+    {
+        if (asdu == null || al == null)
+        {
+            return null;
+        }
+
+        var writer = new AsduWriter(new byte[ApduCodec.MaxApduLength]);
+        asdu.Encode(ref writer, al);
+
+        var result = new byte[writer.Position];
+        writer.Written.CopyTo(result);
+        return result;
+    }
     /// <summary>构造 (TypeID, CA, IOA, Select) 四元组关联键。</summary>
     internal static long MakeKey(TypeID type, int ca, int ioa, bool select) =>
         ((long)type << 48) | ((long)(ca & 0xffff) << 32) | ((long)(ioa & 0xffffff) << 8) | (select ? 1L : 0L);
