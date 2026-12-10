@@ -1,6 +1,40 @@
 IEC60870.NETAsync — Changelog
 =============================
 
+Changes to version 8.0.2
+------------------------
+- fix(CS103): **`RawFrameSent` 上报的是裸 ASDU（TI 起头），不是原始帧**。事件名叫
+  「原始帧发送」，此前两处上报的都是 payload：自定义承载（许继 APDU）首字节是
+  `TI(0x3D)`、没有 `68` 头和长度域；标准 FT1.2 的完整帧在 `LinkLayerEngine` 内部
+  构造后丢弃，事件只能拿到 ASDU（首字节是 TI，如 `0x09`）。订阅方要抓包对照时
+  拿到的是残缺数据，只能自己补帧壳，且与接收侧 `RawFrameReceived` 的粒度不一致。
+  修法不动任何公开方法签名：`SendViaCodecAsync` 返回编解码器产出的完整承载帧；
+  `LinkLayerEngine` 新增 `internal` 重载 `SendConfirmedAndWaitCoreAsync` 返回
+  `(请求帧, 应答帧)`，公开的 `SendConfirmedAndWaitAsync` 转调它、签名不变。
+  现在两个事件都给线上完整帧：FT1.2 为 `68 L L 68 C A [ASDU] CS 16`，
+  自定义承载为 `68 L 控制域4 [ASDU]`。
+- fix(CS104): **同一关联键的并发命令会互相覆盖**。控制命令匹配器 `ControlConfirmationTracker`
+  与读应答匹配器 `ReadResponseTracker` 原先是「每个键一个槽位」，对同一
+  `(TypeID, CA, IOA, Select)` 并发发起 N 条命令时，后登记的直接覆盖先登记的，
+  先登记者只能等超时、确认还会投递错对象。改为每个键一个 FIFO 队列，按装置回应
+  顺序逐个交付。反证：改回单槽位后 `同IOA并发` 用例超时。
+- feat(CS104): `ControlConfirmation` / `ReadResponse` 新增 `RequestAsdu` 与
+  `ResponseApdu`，由匹配器认领帧时附带，调用方不必再从全量事件流里按时间/类型
+  猜哪一帧属于本次操作。无挂起请求时零分配（不重建 APDU）。
+- test: 新增 22 项回归（总数 393 → 415），覆盖：`RawFrameSent` 完整帧（3 项，
+  含反证）、103 收发事件覆盖范围（3 项）、许继推送模式写操作不阻塞周期上送（3 项）、
+  104 并发关联与读并发（含反证）、104 结果对象自带原始报文、104 控制不阻塞上送。
+- examples(103): 新增 `cs103-xuji-interop/FrameTrace.cs`（按「不做成库能力」的要求
+  只放 examples），按操作区间取收发帧差量；新增 `cs103-concurrency-probe`，
+  量化并发读写时的串台、延迟与锁影响。
+- examples(103): 许继定值**批量下发**（表26/27/28，INF=101→102→103→104）与我方
+  内置的单项修改（表29/30，INF=107→108→109→110）是两条独立通道，判别字段是 INF
+  而不是「改了几项」；现场工具抓包证实其「单定值下发」走的是 INF=107 单项通道。
+  修了三个缺陷：预发序号硬编码 1（真装置会把整区整体后移一项）、整区塞进一帧
+  （超过约 80 项就超出 APDU 长度域，现按 `MaxValuesPerFrame` 自动分帧）、
+  空数组下发静默等到超时（现在直接报错）。从站侧按区内 0 基序号累积分帧预发，
+  整区凑齐才发 COT=10 结束帧，越界整体否定、绝不部分写入。
+
 Changes to version 8.0.1
 ------------------------
 - test: 新增 `tools/e2e-regression.sh`，覆盖 5 条链路的示例端到端回归：
