@@ -928,8 +928,11 @@ public sealed class Iec103Client : IIec103Master
         if (_codec is not null)
         {
             var payload = (asdu with { Layout = _codec.Layout }).Encode();
-            await SendViaCodecAsync(payload, ct).ConfigureAwait(false);
-            RaiseRawFrameSent(payload);
+
+            // 上报编解码器真正写出的完整承载帧（如许继的 68 L 控制域4 ASDU），
+            // 而不是裸 ASDU —— 事件叫 RawFrameSent，给的必须是线上帧。
+            var wireFrame = await SendViaCodecAsync(payload, ct).ConfigureAwait(false);
+            RaiseRawFrameSent(wireFrame);
             return;
         }
 
@@ -951,7 +954,8 @@ public sealed class Iec103Client : IIec103Master
         CancellationToken ct)
     {
         var payload = asdu.Encode();
-        var response = await engine.SendConfirmedAndWaitAsync(payload, transaction, ct).ConfigureAwait(false);
+        var (request, response) = await engine.SendConfirmedAndWaitCoreAsync(payload, transaction, ct)
+            .ConfigureAwait(false);
 
         var control = LinkControl.FromByte(response.Control);
         if (control.Function == (byte)SecondaryFunction.Nack)
@@ -959,7 +963,8 @@ public sealed class Iec103Client : IIec103Master
             throw new InvalidOperationException("从站返回 NACK（链路忙或报文未接收）");
         }
 
-        RaiseRawFrameSent(payload);
+        // 上报完整 FT1.2 帧（68 L L 68 C A … CS 16），而不是裸 ASDU
+        RaiseRawFrameSent(request.ToBytes());
         return response;
     }    /// <summary>通用分类事务：发送读/写命令，累积 ASDU 10 响应直到后续标志为 false。</summary>
     private async Task<IReadOnlyList<GenericDataSet>> TransactGenericAsync(Asdu request, CancellationToken ct)
@@ -1504,8 +1509,8 @@ public sealed class Iec103Client : IIec103Master
         return (byte)ca;
     }
 
-    /// <summary>用自定义编解码器发送一个 ASDU（串行化写入，避免多线程交错）。</summary>
-    private async Task SendViaCodecAsync(byte[] asdu, CancellationToken ct)
+    /// <summary>用自定义编解码器发送一个 ASDU，返回编解码器产出的完整承载帧。</summary>
+    private async Task<byte[]> SendViaCodecAsync(byte[] asdu, CancellationToken ct)
     {
         var transport = _transport ?? throw new InvalidOperationException("连接未建立");
         var codec = _codec!;
@@ -1517,6 +1522,7 @@ public sealed class Iec103Client : IIec103Master
             var frame = codec.Encode(asdu);
             SafeInvoke("TraceFrame", () => TraceFrame?.Invoke($"[TX] {codec.Name} {Convert.ToHexString(frame)}"));
             await transport.WriteAsync(frame, ct).ConfigureAwait(false);
+            return frame;
         }
         finally
         {

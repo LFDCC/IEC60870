@@ -119,7 +119,14 @@ public interface IIec103Master : IAsyncDisposable
     /// <summary>原始帧接收（<see cref="byte"/> 为新拷贝，可长期持有）。</summary>
     event Action<byte[]>? RawFrameReceived;
 
-    /// <summary>原始帧发送。</summary>
+    /// <summary>
+    /// 原始帧发送：<see cref="byte"/> 为实际写到线上的<b>完整帧</b>（可长期持有）。
+    /// </summary>
+    /// <remarks>
+    /// 标准 FT1.2 为 <c>68 L L 68 C A [ASDU] CS 16</c>；自定义承载（如许继把 103 ASDU
+    /// 装进 104 APCI）为 <c>68 L 控制域4 [ASDU]</c>。两者都以 <c>0x68</c> 开头但长度公式不同
+    /// （FT1.2：总长 = 4 + L + 2；APDU：总长 = 2 + L）。
+    /// </remarks>
     event Action<byte[]>? RawFrameSent;
 }
 

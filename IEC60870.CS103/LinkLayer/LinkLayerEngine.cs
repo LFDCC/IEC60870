@@ -183,6 +183,22 @@ internal sealed class LinkLayerEngine
         LinkTransaction103 transaction,
         CancellationToken ct)
     {
+        var (_, response) = await SendConfirmedAndWaitCoreAsync(asdu, transaction, ct).ConfigureAwait(false);
+        return response;
+    }
+
+    /// <summary>
+    /// 发送可变帧并等待确认，同时返回<b>实际发出的请求帧</b>（含本轮 FCB 与链路地址）。
+    /// </summary>
+    /// <remarks>
+    /// 请求帧是线上真正的字节，调用方（宿主）拿它上报 <c>RawFrameSent</c> 才准确。
+    /// 超时重发用的是同一帧（FCB 不翻转），返回的就是首次发出的那一帧。
+    /// </remarks>
+    internal async ValueTask<(Ft12Frame Request, Ft12Frame Response)> SendConfirmedAndWaitCoreAsync(
+        ReadOnlyMemory<byte> asdu,
+        LinkTransaction103 transaction,
+        CancellationToken ct)
+    {
         // 整轮重发必须使用同一个 FCB：重发的是「同一帧」，从站才能识别为重复帧。
         var fcb = GetNextFcb(Address);
         var control = LinkControl.SendConfirmed(fcb);
@@ -197,7 +213,8 @@ internal sealed class LinkLayerEngine
 
             try
             {
-                return await transaction.ReadAsync(timeout.Token).ConfigureAwait(false);
+                var response = await transaction.ReadAsync(timeout.Token).ConfigureAwait(false);
+                return (frame, response);
             }
             catch (Iec103TransactionAbortedException)
             {
