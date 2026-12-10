@@ -10,6 +10,7 @@
 using System.Text;
 using IEC60870.CS103;
 using cs103_private_ioa.Xuji;
+using cs103_xuji_interop;
 
 Console.OutputEncoding = Encoding.UTF8;
 
@@ -19,28 +20,25 @@ var verbose = args.Contains("--verbose");
 var ca = new XujiCa(sector: 1, device: 1).ToCommonAddress();
 const byte Fun = 178;
 
-var txFrames = new List<string>();
-var rxFrames = new List<string>();
-var traceLock = new object();
-
 var options = new Iec103Options()
     .UseLinkParameters(l => l.FramingCodecFactory = () => new XujiApduCodec());
 
 await using var client = new Iec103Client("127.0.0.1", port, options);
 XujiPrivateTypes.RegisterAll(client.PrivateTypes);
 
-client.RawFrameSent += raw =>
-{
-    var hex = Convert.ToHexString(raw);
-    lock (traceLock) { txFrames.Add(hex); }
-    if (verbose) Console.WriteLine($"  TX {hex}");
-};
-client.RawFrameReceived += raw =>
-{
-    var hex = Convert.ToHexString(raw);
-    lock (traceLock) { rxFrames.Add(hex); }
-    if (verbose) Console.WriteLine($"  RX {hex}");
-};
+// ══════════════════════════════════════════════════════════════════
+//  抓包：两个独立实例，各管一件事
+// ══════════════════════════════════════════════════════════════════
+// fullTrace  ：全程记录，用于最后的统计与落盘（手动订阅，始终在线）
+// scopeTrace ：只记单次操作，Begin(client) 自动订阅/退订
+//
+// 必须分成两个实例：FrameTrace 无法得知外部是否已手动订阅；同一实例上
+// 既手动订阅又 Begin 会重复订阅，每帧记两次（区间数据翻倍）。
+var fullTrace = new FrameTrace(verbose);
+client.RawFrameSent += fullTrace.OnSent;
+client.RawFrameReceived += fullTrace.OnReceived;
+
+var scopeTrace = new FrameTrace(verbose: false);
 
 // 入站 ASDU 旁路镜像；ref struct 不能跨回调留存，收到即物化
 var inbox = System.Threading.Channels.Channel.CreateUnbounded<Asdu>();
@@ -87,7 +85,6 @@ async Task RunAsync()
 
         var r = await ExpectAsync(XujiTypeIds.VersionResponse, 3000);
         if (r is null) return (false, "未收到 TI=5 版本应答");
-
         var info = (XujiVersionInfo)XujiVersionHandler.Parse(
             new Iec103AsduView(r.Encode(), XujiApduLayout.Instance));
         return (true, $"型号={info.Model} 版本={info.VersionText} CRC=0x{info.RomCrc:X4} COT={r.Cot}");
@@ -95,11 +92,38 @@ async Task RunAsync()
 
     await Step("总召唤 (TI=7)", async () =>
     {
-        await client.SendAsduAsync(new Asdu(
-            TypeIds.GeneralInterrogation, true, 1, CotCodes.CommandAck, false,
-            ca, 255, 0, new byte[] { 0 }, XujiApduLayout.Instance));
+        // 报文快照在 scope 结束时才冻结，所以用显式块：块内只做操作，块后读报文。
+        IReadOnlyList<byte[]> tx, rx;
+        List<Asdu> collected;
 
-        var collected = await CollectUntilAsync(TypeIds.GeneralInterrogationEnd, 4000);
+        using (var scope = scopeTrace.Begin(client))
+        {
+            await client.SendAsduAsync(new Asdu(
+                TypeIds.GeneralInterrogation, true, 1, CotCodes.CommandAck, false,
+                ca, 255, 0, new byte[] { 0 }, XujiApduLayout.Instance));
+
+            collected = await CollectUntilAsync(TypeIds.GeneralInterrogationEnd, 4000);
+
+            // 在块内末尾手动 Dispose 让快照生效，随后就地取出
+            scope.Dispose();
+            tx = scope.Tx;
+            rx = scope.Rx;
+        }
+
+        Console.WriteLine($"     ── 本次总召：发出 {tx.Count} 帧 / 收到 {rx.Count} 帧 ──");
+        foreach (var f in tx)
+        {
+            Console.WriteLine($"       → {Convert.ToHexString(f)}");
+        }
+        foreach (var f in rx.Take(3))
+        {
+            Console.WriteLine($"       ← {Convert.ToHexString(f)}");
+        }
+        if (rx.Count > 3)
+        {
+            Console.WriteLine($"       … 另有 {rx.Count - 3} 帧");
+        }
+
         if (collected.Count == 0) return (false, "未收到任何总召应答帧");
 
         var yiXin = collected.Count(a => a.TypeId == TypeIds.TimeTaggedMessage);
@@ -122,11 +146,34 @@ async Task RunAsync()
         return (true, $"已发送 {now:yyyy-MM-dd HH:mm:ss}（规约未要求应答）");
     });
 
+
     await Step("调定值 - 整区读 (TI=61 INF=100)", async () =>
     {
         var settings = new SettingClient(client, ca, Fun);
-        var values = await settings.ReadAsync(cpu: 1, zone: 15, timeoutMs: 5000);
+
+        XujiSettingValue[] values;
+        IReadOnlyList<byte[]> tx, rx;
+
+        // 快照在 scope 结束时冻结，块后读
+        using (var scope = scopeTrace.Begin(client))
+        {
+            values = await settings.ReadAsync(cpu: 1, zone: 15, timeoutMs: 5000);
+
+            scope.Dispose();
+            tx = scope.Tx;
+            rx = scope.Rx;
+        }
+
         if (values.Length == 0) return (false, "未读到定值");
+
+        foreach (var f in tx)
+        {
+            Console.WriteLine($"调定值发送报文：      → {Convert.ToHexString(f)}");
+        }
+        foreach (var f in rx)
+        {
+            Console.WriteLine($"调定值接收报文：      ← {Convert.ToHexString(f)}");
+        }
 
         var sample = string.Join(", ", values.Take(4).Select(v => v.Raw));
         return (true, $"读到 {values.Length} 项，前 4 项=[{sample}]");
@@ -674,31 +721,16 @@ void PrintSummary()
         Console.WriteLine($"  ❌ {name}: {detail}");
     Console.WriteLine("══════════════════════════════════════════════");
 
-    lock (traceLock)
-    {
-        Console.WriteLine($"\n收发统计: TX {txFrames.Count} 帧 / RX {rxFrames.Count} 帧");
+    var counts = fullTrace.Counts;
+    Console.WriteLine($"\n收发统计: TX {counts.Tx} 帧 / RX {counts.Rx} 帧");
 
-        var traceFile = Path.Combine(AppContext.BaseDirectory,
-            $"client-trace-{DateTime.Now:yyyyMMdd-HHmmss}.log");
-        try
-        {
-            var lines = new List<string>
-            {
-                "# 客户端收发记录（TX = 主站发出，RX = 主站收到）",
-                $"# 目标 127.0.0.1:{port}",
-            };
-            var max = Math.Max(txFrames.Count, rxFrames.Count);
-            for (var i = 0; i < max; i++)
-            {
-                if (i < txFrames.Count) lines.Add($"TX {txFrames[i]}");
-                if (i < rxFrames.Count) lines.Add($"RX {rxFrames[i]}");
-            }
-            File.WriteAllLines(traceFile, lines);
-            Console.WriteLine($"记录已写入 {traceFile}");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"写记录失败: {ex.Message}");
-        }
+    try
+    {
+        var traceFile = fullTrace.WriteLog(AppContext.BaseDirectory, $"127.0.0.1:{port}");
+        Console.WriteLine($"记录已写入 {traceFile}");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"写记录失败: {ex.Message}");
     }
 }
