@@ -124,7 +124,7 @@ public sealed class SettingClient : IAsyncDisposable
     }
 
     /// <summary>读一个定值区的全部定值。</summary>
-    /// <param name="cpu">CPU 板地址（0-15，15 表示全部）。</param>
+    /// <param name="cpu">CPU 板地址（信息体首字节的高半字节）。</param>
     /// <param name="zone">定值区号（0-15，15 表示当前运行区）。</param>
     /// <param name="timeoutMs">整体超时。</param>
     /// <param name="ct">取消令牌。</param>
@@ -132,6 +132,69 @@ public sealed class SettingClient : IAsyncDisposable
     /// <exception cref="InvalidOperationException">装置否定应答（无此定值）。</exception>
     public Task<XujiSettingValue[]> ReadAsync(byte cpu, byte zone, int timeoutMs = 5000, CancellationToken ct = default)
         => SerializedAsync(() => ReadCoreAsync(cpu, zone, timeoutMs, ct), ct);
+
+    /// <summary>
+    /// 依次读多块 CPU 板的同一个定值区，每块板发一条独立的读请求。
+    /// </summary>
+    /// <param name="cpus">CPU 板地址列表，按给定顺序逐条发送。</param>
+    /// <param name="zone">定值区号（15 = 当前运行区）。</param>
+    /// <param name="timeoutMs"><b>每块板</b>的超时。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>板号 → 该项定值。装置没有的板（回 COT=21）不出现在结果里。</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>为什么是一条一条发，而不是一次要全部</b>：CPU 板号在信息体首字节的高半字节
+    /// （见 <see cref="XujiSettingCommand"/>），是<b>帧级</b>字段，每项定值只带「值 2B + 属性 1B」。
+    /// 一帧装不下两块板的定值 —— 收下来也无从归属。所以「全部板」只能用多条请求表达。
+    /// </para>
+    /// <para>
+    /// <b>为什么不用 CPU=15</b>：规约里低半字节的 15 明确是「当前运行区」（表26 注），
+    /// 但高半字节的 15 是否表示「全部 CPU」<b>没有原文依据</b>，也从未在实测中出现过。
+    /// 这里只用「显式列板号」这一条确定可用的路径。
+    /// </para>
+    /// <para>
+    /// <b>整批独占</b>：103 无 IOA、无序号，同一 INF 的并发请求无法区分应答归属
+    /// （A 的应答会被 B 取走）。所以整个循环在一次 <see cref="SerializedAsync{T}"/> 内完成，
+    /// 中途不会插入别的定值操作。
+    /// </para>
+    /// <para>
+    /// 某块板否定应答（装置没这块板）只跳过该板、不影响其余板；
+    /// 其余异常（超时、链路断开）照常抛出。
+    /// </para>
+    /// </remarks>
+    public Task<Dictionary<byte, XujiSettingValue[]>> ReadAllBoardsAsync(
+        IEnumerable<byte> cpus, byte zone, int timeoutMs = 5000, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(cpus);
+
+        // 物化一次：调用方传的可能是一次性序列，循环里要重复枚举
+        var boards = cpus.Distinct().ToArray();
+        if (boards.Length == 0)
+        {
+            throw new ArgumentException("至少要指定一块 CPU 板", nameof(cpus));
+        }
+
+        return SerializedAsync(async () =>
+        {
+            var result = new Dictionary<byte, XujiSettingValue[]>(boards.Length);
+
+            foreach (var cpu in boards)
+            {
+                try
+                {
+                    // 走 Core 版本：SerializedAsync 的锁已经在手，再调 ReadAsync 会重复获取
+                    // 不可重入的 SemaphoreSlim 而死锁。
+                    result[cpu] = await ReadCoreAsync(cpu, zone, timeoutMs, ct).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    // 装置没有这块板：回 COT=21 否定。跳过，其余板照常读。
+                }
+            }
+
+            return result;
+        }, ct);
+    }
 
     private async Task<XujiSettingValue[]> ReadCoreAsync(byte cpu, byte zone, int timeoutMs, CancellationToken ct)
     {
